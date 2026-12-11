@@ -1,0 +1,54 @@
+[workspace]
+resolver = "2"
+members = ["crates/core", "crates/app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+oxipng = { version = "10.2.1", default-features = false, features = [
+  "parallel",
+  "zopfli",
+] }
+rayon = "1.12"
+crossbeam-channel = "0.5"
+walkdir = "3.1"
+serde = { version = "1.0", features = ["derive"] }
+toml = "1.2.3"
+directories = "6.0"
+trash = "5.4"
+thiserror = "2.0"
+
+egui = { version = "0.38.0", default-features = false, features = [
+  "default_fonts",
+] }
+eframe = { version = "0.38.0", default-features = false, features = [
+  "glow",
+  "default_fonts",
+  "system_fonts",
+  "accesskit",
+  "clipboard",
+  "x11",
+  "wayland",
+] }
+egui_extras = { version = "0.38.0", default-features = false }
+rfd = "0.18.0"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+# Keep hot compression kernels at max speed while keeping the rest of the binary compact.
+[profile.release.package.oxipng]
+opt-level = 3
+
+[profile.release.package.libdeflater]
+opt-level = 3
+
+[profile.release.package.zopfli]
+opt-level = 3

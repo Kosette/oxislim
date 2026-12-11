@@ -1,0 +1,16 @@
+[package]
+name = "oxislim-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+oxipng.workspace = true
+rayon.workspace = true
+crossbeam-channel.workspace = true
+walkdir.workspace = true
+serde.workspace = true
+toml.workspace = true
+directories.workspace = true
+trash.workspace = true
+thiserror.workspace = true
