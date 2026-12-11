@@ -1,6 +1,10 @@
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static CFG_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Built-in lossless optimization presets mapped to `oxipng` parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +117,32 @@ pub enum ThemePreference {
     Dark,
 }
 
+/// Validates a user-provided filename suffix for `OutputMode::Suffix`.
+///
+/// Rejects path separators, directory traversal sequences (`..`), control characters,
+/// and Windows-forbidden filename characters to prevent path traversal and invalid OS filenames.
+pub fn validate_suffix(raw: &str) -> Result<&str, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok("_opt");
+    }
+    if trimmed.len() > 64 {
+        return Err("后缀长度不能超过 64 个字符");
+    }
+    if trimmed.contains("..") {
+        return Err("后缀不能包含 \"..\"");
+    }
+    if trimmed.ends_with('.') {
+        return Err("后缀不能以点号结尾");
+    }
+    for ch in trimmed.chars() {
+        if ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+            return Err("后缀不能包含路径分隔符或非法文件名字符 (\\ / : * ? \" < > |)");
+        }
+    }
+    Ok(trimmed)
+}
+
 /// Complete `oxipng` lossless optimization configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -170,83 +200,102 @@ impl Default for OptimizeConfig {
     }
 }
 
+struct PresetSpec {
+    preset: Preset,
+    level: u8,
+    strip: StripMode,
+    interlace: InterlaceMode,
+    optimize_alpha: bool,
+    use_zopfli: bool,
+    zopfli_iterations: u8,
+    fast_evaluation: bool,
+}
+
+const BUILTIN_SPECS: [PresetSpec; 4] = [
+    PresetSpec {
+        preset: Preset::Fast,
+        level: 1,
+        strip: StripMode::Safe,
+        interlace: InterlaceMode::Keep,
+        optimize_alpha: false,
+        use_zopfli: false,
+        zopfli_iterations: 15,
+        fast_evaluation: true,
+    },
+    PresetSpec {
+        preset: Preset::Balanced,
+        level: 2,
+        strip: StripMode::Safe,
+        interlace: InterlaceMode::Strip,
+        optimize_alpha: false,
+        use_zopfli: false,
+        zopfli_iterations: 15,
+        fast_evaluation: true,
+    },
+    PresetSpec {
+        preset: Preset::High,
+        level: 4,
+        strip: StripMode::Safe,
+        interlace: InterlaceMode::Strip,
+        optimize_alpha: true,
+        use_zopfli: false,
+        zopfli_iterations: 15,
+        fast_evaluation: true,
+    },
+    PresetSpec {
+        preset: Preset::Max,
+        level: 6,
+        strip: StripMode::All,
+        interlace: InterlaceMode::Strip,
+        optimize_alpha: true,
+        use_zopfli: true,
+        zopfli_iterations: 15,
+        fast_evaluation: false,
+    },
+];
+
 impl OptimizeConfig {
     /// Applies a built-in preset to the compression fields while keeping output/runtime preferences intact.
     pub fn apply_preset(&mut self, preset: Preset) {
-        match preset {
-            Preset::Fast => {
-                self.level = 1;
-                self.strip = StripMode::Safe;
-                self.interlace = InterlaceMode::Keep;
-                self.optimize_alpha = false;
-                self.use_zopfli = false;
-                self.bit_depth_reduction = true;
-                self.color_type_reduction = true;
-                self.palette_reduction = true;
-                self.grayscale_reduction = true;
-                self.fast_evaluation = true;
+        if let Some(spec) = BUILTIN_SPECS.iter().find(|s| s.preset == preset) {
+            self.level = spec.level;
+            self.strip = spec.strip;
+            self.interlace = spec.interlace;
+            self.optimize_alpha = spec.optimize_alpha;
+            self.use_zopfli = spec.use_zopfli;
+            if spec.use_zopfli {
+                self.zopfli_iterations = spec.zopfli_iterations;
             }
-            Preset::Balanced => {
-                self.level = 2;
-                self.strip = StripMode::Safe;
-                self.interlace = InterlaceMode::Strip;
-                self.optimize_alpha = false;
-                self.use_zopfli = false;
-                self.bit_depth_reduction = true;
-                self.color_type_reduction = true;
-                self.palette_reduction = true;
-                self.grayscale_reduction = true;
-                self.fast_evaluation = true;
-            }
-            Preset::High => {
-                self.level = 4;
-                self.strip = StripMode::Safe;
-                self.interlace = InterlaceMode::Strip;
-                self.optimize_alpha = true;
-                self.use_zopfli = false;
-                self.bit_depth_reduction = true;
-                self.color_type_reduction = true;
-                self.palette_reduction = true;
-                self.grayscale_reduction = true;
-                self.fast_evaluation = true;
-            }
-            Preset::Max => {
-                self.level = 6;
-                self.strip = StripMode::All;
-                self.interlace = InterlaceMode::Strip;
-                self.optimize_alpha = true;
-                self.use_zopfli = true;
-                self.zopfli_iterations = 15;
-                self.bit_depth_reduction = true;
-                self.color_type_reduction = true;
-                self.palette_reduction = true;
-                self.grayscale_reduction = true;
-                self.fast_evaluation = false;
-            }
-            Preset::Custom => {}
+            self.bit_depth_reduction = true;
+            self.color_type_reduction = true;
+            self.palette_reduction = true;
+            self.grayscale_reduction = true;
+            self.fast_evaluation = spec.fast_evaluation;
         }
     }
 
-    /// Detects whether current compression parameters match one of the built-in presets.
+    /// Zero-allocation detection of whether current compression parameters match a built-in preset.
     pub fn detect_preset(&self) -> Preset {
-        for preset in Preset::ALL_BUILTIN {
-            let mut probe = self.clone();
-            probe.apply_preset(preset);
+        if !(self.bit_depth_reduction
+            && self.color_type_reduction
+            && self.palette_reduction
+            && self.grayscale_reduction)
+        {
+            return Preset::Custom;
+        }
+
+        for spec in &BUILTIN_SPECS {
             let same_zopfli_iters =
-                !self.use_zopfli || probe.zopfli_iterations == self.zopfli_iterations;
-            if probe.level == self.level
-                && probe.strip == self.strip
-                && probe.interlace == self.interlace
-                && probe.optimize_alpha == self.optimize_alpha
-                && probe.use_zopfli == self.use_zopfli
+                !self.use_zopfli || spec.zopfli_iterations == self.zopfli_iterations;
+            if spec.level == self.level
+                && spec.strip == self.strip
+                && spec.interlace == self.interlace
+                && spec.optimize_alpha == self.optimize_alpha
+                && spec.use_zopfli == self.use_zopfli
                 && same_zopfli_iters
-                && probe.bit_depth_reduction == self.bit_depth_reduction
-                && probe.color_type_reduction == self.color_type_reduction
-                && probe.palette_reduction == self.palette_reduction
-                && probe.grayscale_reduction == self.grayscale_reduction
-                && probe.fast_evaluation == self.fast_evaluation
+                && spec.fast_evaluation == self.fast_evaluation
             {
-                return preset;
+                return spec.preset;
             }
         }
         Preset::Custom
@@ -281,8 +330,8 @@ impl Default for WindowConfig {
         Self {
             x: None,
             y: None,
-            width: 1080.0,
-            height: 680.0,
+            width: 1200.0,
+            height: 760.0,
             maximized: false,
         }
     }
@@ -312,8 +361,8 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    /// Resolves config file path. Uses portable mode if `oxislim.toml` or `portable` exists beside the binary.
-    pub fn config_path() -> Option<PathBuf> {
+    /// Returns the portable config path if `oxislim.toml` or `portable` exists beside the binary.
+    fn portable_config_path() -> Option<PathBuf> {
         if let Ok(exe) = std::env::current_exe()
             && let Some(dir) = exe.parent()
         {
@@ -323,8 +372,35 @@ impl AppConfig {
                 return Some(portable_cfg);
             }
         }
-        directories::ProjectDirs::from("io", "oxislim", "OxiSlim")
-            .map(|dirs| dirs.config_dir().join("config.toml"))
+        None
+    }
+
+    /// Returns `true` when running in portable mode (config stored alongside executable).
+    pub fn is_portable() -> bool {
+        Self::portable_config_path().is_some()
+    }
+
+    /// Resolves config file path:
+    /// - Portable mode: `<exe_dir>/oxislim.toml`
+    /// - Windows: `%APPDATA%\OxiSlim\config.toml`
+    /// - macOS: `~/Library/Application Support/OxiSlim/config.toml`
+    /// - Linux: `~/.config/oxislim/config.toml`
+    pub fn config_path() -> Option<PathBuf> {
+        if let Some(portable) = Self::portable_config_path() {
+            return Some(portable);
+        }
+        let base = directories::BaseDirs::new()?;
+        let app_dir = if cfg!(any(target_os = "windows", target_os = "macos")) {
+            base.config_dir().join("OxiSlim")
+        } else {
+            base.config_dir().join("oxislim")
+        };
+        Some(app_dir.join("config.toml"))
+    }
+
+    /// Returns the directory containing the active config file.
+    pub fn config_dir() -> Option<PathBuf> {
+        Self::config_path().and_then(|p| p.parent().map(PathBuf::from))
     }
 
     pub fn load() -> Self {
@@ -345,12 +421,72 @@ impl AppConfig {
         self.save_to(&path)
     }
 
+    /// Atomically writes serialized TOML config via a unique temporary file in the same directory.
     pub fn save_to(&self, path: &Path) -> Result<(), std::io::Error> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+
         let serialized = toml::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        fs::write(path, serialized)
+
+        let pid = std::process::id();
+        let mut created = None;
+        for _ in 0..32 {
+            let seq = CFG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(".oxislim_cfg_{pid}_{seq}.tmp"));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    created = Some((candidate, file));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        let (tmp_path, mut file) = created.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "failed to allocate temporary config file",
+            )
+        })?;
+
+        let write_res = (|| -> Result<(), std::io::Error> {
+            file.write_all(serialized.as_bytes())?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        drop(file);
+
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        #[cfg(windows)]
+        if path.exists() && fs::rename(&tmp_path, path).is_err() {
+            let seq = CFG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let bak = parent.join(format!(".oxislim_cfg_bak_{pid}_{seq}.tmp"));
+            if let Err(err) = fs::rename(path, &bak) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+            if let Err(err) = fs::rename(&tmp_path, path) {
+                let _ = fs::rename(&bak, path);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+            let _ = fs::remove_file(&bak);
+            return Ok(());
+        }
+
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        Ok(())
     }
 }

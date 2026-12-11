@@ -4,3 +4,9 @@ rustflags = ["-C", "target-feature=+crt-static"]
 
 [target.aarch64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# Enable ISO C11 mode on MSVC so libdeflate-sys defines __STDC_NO_ATOMICS__
+# and selects its MSVC-compatible fallback instead of failing on <stdatomic.h>.
+[env]
+CFLAGS_x86_64_pc_windows_msvc = "/std:c11"
+CFLAGS_aarch64_pc_windows_msvc = "/std:c11"

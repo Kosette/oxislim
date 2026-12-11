@@ -2,16 +2,18 @@ use crate::fonts::configure_system_fonts;
 use crate::platform::{open_directory, reveal_in_file_manager};
 use crate::theme::{Palette, apply_theme};
 use crate::widgets::{
-    HeroAction, brand_logo, card_frame, danger_button, drag_hover_overlay, hero_dropzone, kpi_card,
+    HeroAction, card_frame, danger_button, drag_hover_overlay, hero_dropzone, kpi_card,
     primary_button, savings_indicator, secondary_button, segmented_control, setting_toggle_row,
-    smooth_progress_bar, status_pill, subtle_button, toggle_switch,
+    smooth_progress_bar, status_pill, styled_slider_u8, styled_slider_usize, subtle_button,
+    toggle_switch,
 };
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use egui::{Align, CornerRadius, Frame, Layout, Margin, RichText, Stroke, TextEdit, Ui, Vec2};
 use egui_extras::{Column, TableBuilder};
 use oxislim_core::{
-    AppConfig, BatchHandle, InterlaceMode, JobEvent, JobId, JobRequest, OutputMode, PngMetadata,
-    Preset, StripMode, ThemePreference, collect_png_files, format_bytes, start_batch,
+    AppConfig, BatchHandle, DiscoveredFile, InterlaceMode, JobEvent, JobId, JobRequest, OutputMode,
+    PngMetadata, Preset, StripMode, ThemePreference, collect_png_files, format_bytes, start_batch,
+    validate_suffix,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -26,6 +28,16 @@ enum TaskStatus {
     AlreadyOptimal,
     Cancelled,
     Failed(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunScope {
+    /// Only run `Pending` and `Cancelled` items.
+    PendingOnly,
+    /// Only retry `Failed` items.
+    RetryFailedOnly,
+    /// Re-run every item in the queue.
+    RerunAll,
 }
 
 #[derive(Debug, Clone)]
@@ -68,7 +80,7 @@ impl QueueItem {
 }
 
 enum DialogMessage {
-    AddPaths(Vec<PathBuf>),
+    ScanCompleted(Option<Vec<DiscoveredFile>>),
     SetOutputDir(PathBuf),
 }
 
@@ -83,6 +95,7 @@ pub struct OxiSlimApp {
     active_batch: Option<BatchHandle>,
     batch_started_at: Option<Instant>,
     last_batch_duration: Option<Duration>,
+    scanning_tasks: usize,
 
     dialog_tx: Sender<DialogMessage>,
     dialog_rx: Receiver<DialogMessage>,
@@ -91,6 +104,7 @@ pub struct OxiSlimApp {
     // Initial startup paths (from CLI args or dragging onto executable icon)
     startup_paths: Vec<PathBuf>,
     config_dirty: bool,
+    brand_icon: egui::TextureHandle,
 }
 
 impl OxiSlimApp {
@@ -102,6 +116,13 @@ impl OxiSlimApp {
         configure_system_fonts(&cc.egui_ctx);
         let palette = apply_theme(&cc.egui_ctx, config.theme);
         let (dialog_tx, dialog_rx) = unbounded();
+        let brand_image =
+            egui::ColorImage::from_rgba_unmultiplied([64, 64], crate::APP_ICON_64_RGBA);
+        let brand_icon = cc.egui_ctx.load_texture(
+            "oxislim-brand-icon",
+            brand_image,
+            egui::TextureOptions::LINEAR,
+        );
 
         Self {
             config,
@@ -113,11 +134,13 @@ impl OxiSlimApp {
             active_batch: None,
             batch_started_at: None,
             last_batch_duration: None,
+            scanning_tasks: 0,
             dialog_tx,
             dialog_rx,
             toast: None,
             startup_paths,
             config_dirty: false,
+            brand_icon,
         }
     }
 
@@ -129,11 +152,28 @@ impl OxiSlimApp {
         self.toast = Some((msg.into(), Instant::now()));
     }
 
-    fn ingest_paths(&mut self, raw_paths: &[PathBuf], ctx: &egui::Context) {
+    /// Scans dropped/selected paths on a background thread so huge nested folders never stall the UI.
+    fn ingest_paths(&mut self, raw_paths: Vec<PathBuf>, ctx: &egui::Context) {
         if raw_paths.is_empty() {
             return;
         }
-        let discovered = collect_png_files(raw_paths);
+        self.scanning_tasks += 1;
+        let tx = self.dialog_tx.clone();
+        let repaint = ctx.clone();
+        let spawn_res = std::thread::Builder::new()
+            .name("oxislim-scanner".to_string())
+            .spawn(move || {
+                let discovered = collect_png_files(&raw_paths);
+                let _ = tx.send(DialogMessage::ScanCompleted(Some(discovered)));
+                repaint.request_repaint();
+            });
+        if spawn_res.is_err() {
+            self.scanning_tasks = self.scanning_tasks.saturating_sub(1);
+            self.set_toast("启动目录扫描线程失败");
+        }
+    }
+
+    fn apply_discovered_files(&mut self, discovered: Vec<DiscoveredFile>, ctx: &egui::Context) {
         let mut added = 0usize;
 
         for file in discovered {
@@ -182,18 +222,33 @@ impl OxiSlimApp {
         } else {
             self.set_toast(format!("已添加 {added} 个 PNG 文件"));
             if self.config.auto_start_on_drop && !self.is_running() && self.can_start_output() {
-                self.launch_pending(ctx, false);
+                self.launch_batch(ctx, RunScope::PendingOnly);
             }
         }
     }
 
-    fn can_start_output(&self) -> bool {
-        self.config.optimize.output_mode != OutputMode::Directory
-            || self.config.optimize.output_dir.is_some()
+    fn suffix_validation_error(&self) -> Option<&'static str> {
+        if self.config.optimize.output_mode == OutputMode::Suffix {
+            validate_suffix(&self.config.optimize.suffix).err()
+        } else {
+            None
+        }
     }
 
-    fn launch_pending(&mut self, ctx: &egui::Context, include_failed: bool) {
+    fn can_start_output(&self) -> bool {
+        match self.config.optimize.output_mode {
+            OutputMode::Overwrite => true,
+            OutputMode::Suffix => validate_suffix(&self.config.optimize.suffix).is_ok(),
+            OutputMode::Directory => self.config.optimize.output_dir.is_some(),
+        }
+    }
+
+    fn launch_batch(&mut self, ctx: &egui::Context, scope: RunScope) {
         if self.is_running() {
+            return;
+        }
+        if let Some(err) = self.suffix_validation_error() {
+            self.set_toast(format!("后缀无效：{err}"));
             return;
         }
         if !self.can_start_output() {
@@ -203,25 +258,17 @@ impl OxiSlimApp {
 
         let mut jobs = Vec::new();
         for item in &mut self.items {
-            let eligible = matches!(item.status, TaskStatus::Pending | TaskStatus::Cancelled)
-                || (include_failed && matches!(item.status, TaskStatus::Failed(_)));
+            let eligible = match scope {
+                RunScope::PendingOnly => {
+                    matches!(item.status, TaskStatus::Pending | TaskStatus::Cancelled)
+                }
+                RunScope::RetryFailedOnly => matches!(item.status, TaskStatus::Failed(_)),
+                RunScope::RerunAll => true,
+            };
             if eligible {
                 item.status = TaskStatus::Pending;
                 item.optimized_size = None;
-                item.elapsed = None;
-                jobs.push(JobRequest {
-                    id: item.id,
-                    path: item.path.clone(),
-                    root_dir: item.root_dir.clone(),
-                });
-            }
-        }
-
-        if jobs.is_empty() {
-            // If every item is already finished and user clicked Start explicitly, allow re-running all.
-            for item in &mut self.items {
-                item.status = TaskStatus::Pending;
-                item.optimized_size = None;
+                item.output_path = None;
                 item.elapsed = None;
                 jobs.push(JobRequest {
                     id: item.id,
@@ -236,36 +283,47 @@ impl OxiSlimApp {
         }
 
         let repaint_ctx = ctx.clone();
-        let handle = start_batch(
+        match start_batch(
             jobs,
             self.config.optimize.clone(),
             Arc::new(move || repaint_ctx.request_repaint()),
-        );
-        self.active_batch = Some(handle);
-        self.batch_started_at = Some(Instant::now());
-        self.last_batch_duration = None;
+        ) {
+            Ok(handle) => {
+                self.active_batch = Some(handle);
+                self.batch_started_at = Some(Instant::now());
+                self.last_batch_duration = None;
+            }
+            Err(err) => {
+                self.set_toast(format!("启动压缩任务失败：{err}"));
+            }
+        }
     }
 
     fn poll_background(&mut self, ctx: &egui::Context) {
         // Consume initial startup paths once after window creation.
         if !self.startup_paths.is_empty() {
             let paths = std::mem::take(&mut self.startup_paths);
-            self.ingest_paths(&paths, ctx);
+            self.ingest_paths(paths, ctx);
         }
 
-        // Consume non-blocking file dialog messages.
-        let mut incoming_paths = Vec::new();
+        // Consume non-blocking dialog & background scan messages.
+        let mut scanned_batches = Vec::new();
         for msg in self.dialog_rx.try_iter() {
             match msg {
-                DialogMessage::AddPaths(paths) => incoming_paths.extend(paths),
+                DialogMessage::ScanCompleted(maybe_files) => {
+                    self.scanning_tasks = self.scanning_tasks.saturating_sub(1);
+                    if let Some(files) = maybe_files {
+                        scanned_batches.push(files);
+                    }
+                }
                 DialogMessage::SetOutputDir(dir) => {
                     self.config.optimize.output_dir = Some(dir);
                     self.config_dirty = true;
                 }
             }
         }
-        if !incoming_paths.is_empty() {
-            self.ingest_paths(&incoming_paths, ctx);
+        for batch in scanned_batches {
+            self.apply_discovered_files(batch, ctx);
         }
 
         // Drain optimization progress events.
@@ -320,7 +378,14 @@ impl OxiSlimApp {
             if cancelled {
                 self.set_toast("已停止剩余优化任务");
             } else {
-                self.set_toast("队列优化全部完成");
+                // If user dropped additional files while the previous batch was running,
+                // automatically continue processing them when auto_start_on_drop is enabled.
+                let has_pending = self.items.iter().any(|i| i.status == TaskStatus::Pending);
+                if self.config.auto_start_on_drop && has_pending && self.can_start_output() {
+                    self.launch_batch(ctx, RunScope::PendingOnly);
+                } else {
+                    self.set_toast("队列优化全部完成");
+                }
             }
         }
 
@@ -332,32 +397,32 @@ impl OxiSlimApp {
         }
     }
 
-    fn open_files_dialog(&self, ctx: &egui::Context) {
+    fn open_files_dialog(&mut self, ctx: &egui::Context) {
         let tx = self.dialog_tx.clone();
         let repaint = ctx.clone();
-        std::thread::spawn(move || {
-            if let Some(files) = rfd::FileDialog::new()
+        self.scanning_tasks += 1;
+        let _ = std::thread::spawn(move || {
+            let discovered = rfd::FileDialog::new()
                 .set_title("选择 PNG 图片")
                 .add_filter("PNG / APNG 图像", &["png", "apng"])
                 .pick_files()
-            {
-                let _ = tx.send(DialogMessage::AddPaths(files));
-                repaint.request_repaint();
-            }
+                .map(|files| collect_png_files(&files));
+            let _ = tx.send(DialogMessage::ScanCompleted(discovered));
+            repaint.request_repaint();
         });
     }
 
-    fn open_folder_dialog(&self, ctx: &egui::Context) {
+    fn open_folder_dialog(&mut self, ctx: &egui::Context) {
         let tx = self.dialog_tx.clone();
         let repaint = ctx.clone();
-        std::thread::spawn(move || {
-            if let Some(folder) = rfd::FileDialog::new()
+        self.scanning_tasks += 1;
+        let _ = std::thread::spawn(move || {
+            let discovered = rfd::FileDialog::new()
                 .set_title("选择包含 PNG 的文件夹")
                 .pick_folder()
-            {
-                let _ = tx.send(DialogMessage::AddPaths(vec![folder]));
-                repaint.request_repaint();
-            }
+                .map(|folder| collect_png_files(&[folder]));
+            let _ = tx.send(DialogMessage::ScanCompleted(discovered));
+            repaint.request_repaint();
         });
     }
 
@@ -415,8 +480,11 @@ impl OxiSlimApp {
         ctx.input(|i| {
             let vp = i.viewport();
             let maximized = vp.maximized.unwrap_or(false);
-            self.config.window.maximized = maximized;
-            if !maximized {
+            let minimized = vp.minimized.unwrap_or(false);
+            if !minimized {
+                self.config.window.maximized = maximized;
+            }
+            if !maximized && !minimized {
                 if let Some(inner) = vp.inner_rect
                     && inner.width() >= 640.0
                     && inner.height() >= 420.0
@@ -424,7 +492,12 @@ impl OxiSlimApp {
                     self.config.window.width = inner.width();
                     self.config.window.height = inner.height();
                 }
-                if let Some(outer) = vp.outer_rect {
+                if let Some(outer) = vp.outer_rect
+                    && outer.min.x.is_finite()
+                    && outer.min.y.is_finite()
+                    && outer.min.x > -10000.0
+                    && outer.min.y > -10000.0
+                {
                     self.config.window.x = Some(outer.min.x);
                     self.config.window.y = Some(outer.min.y);
                 }
@@ -436,14 +509,13 @@ impl OxiSlimApp {
         let p = self.palette;
         let ctx = ui.ctx().clone();
 
-        Frame::new()
+        let resp = Frame::new()
             .fill(p.surface)
             .inner_margin(Margin::symmetric(16, 10))
-            .stroke(Stroke::new(1.0, p.border))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     // Brand cluster
-                    brand_logo(ui, 30.0, p);
+                    ui.add(egui::Image::new((self.brand_icon.id(), Vec2::splat(32.0))));
                     ui.add_space(4.0);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
@@ -515,6 +587,11 @@ impl OxiSlimApp {
                     });
                 });
             });
+
+        // Draw only a crisp 1px bottom hairline divider (no outer edge box)
+        let rect = resp.response.rect;
+        ui.painter()
+            .hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, p.border));
     }
 
     fn render_sidebar(&mut self, ui: &mut Ui) {
@@ -525,7 +602,7 @@ impl OxiSlimApp {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.add_space(10.0);
+                ui.add_space(8.0);
                 ui.add_enabled_ui(!locked, |ui| {
                     // Card 1: Presets
                     card_frame(p).show(ui, |ui| {
@@ -533,7 +610,7 @@ impl OxiSlimApp {
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new("优化预设")
-                                    .size(14.0)
+                                    .size(13.5)
                                     .strong()
                                     .color(p.text_primary),
                             );
@@ -546,7 +623,7 @@ impl OxiSlimApp {
                             });
                         });
 
-                        ui.add_space(6.0);
+                        ui.add_space(4.0);
                         let mut selected = active_preset;
                         let preset_opts = [
                             (Preset::Fast, "极速"),
@@ -559,29 +636,29 @@ impl OxiSlimApp {
                             self.config_dirty = true;
                         }
 
-                        ui.add_space(6.0);
+                        ui.add_space(4.0);
                         ui.label(
                             RichText::new(active_preset.description())
-                                .size(11.5)
+                                .size(11.2)
                                 .color(p.text_secondary),
                         );
                     });
 
-                    ui.add_space(10.0);
+                    ui.add_space(8.0);
 
                     // Card 2: Common OxiPNG Parameters
                     card_frame(p).show(ui, |ui| {
                         ui.label(
                             RichText::new("OxiPNG 压缩参数")
-                                .size(14.0)
+                                .size(13.5)
                                 .strong()
                                 .color(p.text_primary),
                         );
-                        ui.add_space(8.0);
+                        ui.add_space(6.0);
 
                         // Optimization level 0..=6
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("压缩强度").size(13.0).color(p.text_primary));
+                            ui.label(RichText::new("压缩强度").size(12.8).color(p.text_primary));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 let lvl = self.config.optimize.level;
                                 let tag = match lvl {
@@ -602,25 +679,18 @@ impl OxiSlimApp {
                                 );
                             });
                         });
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut self.config.optimize.level, 0..=6)
-                                    .show_value(false),
-                            )
-                            .changed()
-                        {
+                        if styled_slider_u8(ui, &mut self.config.optimize.level, 0, 6, true, p) {
                             // Mirror oxipng CLI convention: levels 5-6 turn off fast evaluation by default.
                             self.config.optimize.fast_evaluation = self.config.optimize.level < 5;
                             self.config_dirty = true;
                         }
 
-                        ui.add_space(8.0);
+                        ui.add_space(5.0);
                         ui.label(
                             RichText::new("元数据清理")
-                                .size(12.5)
+                                .size(12.0)
                                 .color(p.text_secondary),
                         );
-                        ui.add_space(2.0);
                         let strip_opts = [
                             (StripMode::None, "保留"),
                             (StripMode::Safe, "安全清理"),
@@ -630,13 +700,12 @@ impl OxiSlimApp {
                             self.config_dirty = true;
                         }
 
-                        ui.add_space(8.0);
+                        ui.add_space(5.0);
                         ui.label(
                             RichText::new("交错模式 (Adam7)")
-                                .size(12.5)
+                                .size(12.0)
                                 .color(p.text_secondary),
                         );
-                        ui.add_space(2.0);
                         let interlace_opts = [
                             (InterlaceMode::Keep, "保持"),
                             (InterlaceMode::Strip, "移除交错"),
@@ -651,9 +720,9 @@ impl OxiSlimApp {
                             self.config_dirty = true;
                         }
 
-                        ui.add_space(10.0);
+                        ui.add_space(7.0);
                         ui.separator();
-                        ui.add_space(6.0);
+                        ui.add_space(4.0);
 
                         if setting_toggle_row(
                             ui,
@@ -665,7 +734,7 @@ impl OxiSlimApp {
                             self.config_dirty = true;
                         }
 
-                        ui.add_space(6.0);
+                        ui.add_space(4.0);
                         if setting_toggle_row(
                             ui,
                             "Zopfli 极限压缩",
@@ -677,7 +746,7 @@ impl OxiSlimApp {
                         }
 
                         if self.config.optimize.use_zopfli {
-                            ui.add_space(4.0);
+                            ui.add_space(3.0);
                             Frame::new()
                                 .fill(p.surface_subtle)
                                 .corner_radius(CornerRadius::same(8))
@@ -704,36 +773,34 @@ impl OxiSlimApp {
                                             },
                                         );
                                     });
-                                    if ui
-                                        .add(
-                                            egui::Slider::new(
-                                                &mut self.config.optimize.zopfli_iterations,
-                                                5..=50,
-                                            )
-                                            .show_value(false),
-                                        )
-                                        .changed()
-                                    {
+                                    if styled_slider_u8(
+                                        ui,
+                                        &mut self.config.optimize.zopfli_iterations,
+                                        5,
+                                        50,
+                                        false,
+                                        p,
+                                    ) {
                                         self.config_dirty = true;
                                     }
                                 });
                         }
 
-                        ui.add_space(6.0);
+                        ui.add_space(4.0);
                         if setting_toggle_row(
                             ui,
-                            "保留修改时间 (mtime)",
-                            "不破坏相册时间或构建增量缓存",
+                            "保留文件时间戳",
+                            "保持原创建、修改与访问时间",
                             &mut self.config.optimize.preserve_mtime,
                             p,
                         ) {
                             self.config_dirty = true;
                         }
 
-                        ui.add_space(8.0);
+                        ui.add_space(5.0);
                         egui::CollapsingHeader::new(
                             RichText::new("高级无损变换与并发")
-                                .size(12.5)
+                                .size(12.0)
                                 .color(p.text_secondary),
                         )
                         .default_open(false)
@@ -805,32 +872,30 @@ impl OxiSlimApp {
                                     );
                                 });
                             });
-                            if ui
-                                .add(
-                                    egui::Slider::new(
-                                        &mut self.config.optimize.threads,
-                                        0..=max_cpus,
-                                    )
-                                    .show_value(false),
-                                )
-                                .changed()
-                            {
+                            if styled_slider_usize(
+                                ui,
+                                &mut self.config.optimize.threads,
+                                0,
+                                max_cpus,
+                                max_cpus <= 12,
+                                p,
+                            ) {
                                 self.config_dirty = true;
                             }
                         });
                     });
 
-                    ui.add_space(10.0);
+                    ui.add_space(8.0);
 
                     // Card 3: Output Strategy
                     card_frame(p).show(ui, |ui| {
                         ui.label(
                             RichText::new("输出策略")
-                                .size(14.0)
+                                .size(13.5)
                                 .strong()
                                 .color(p.text_primary),
                         );
-                        ui.add_space(8.0);
+                        ui.add_space(5.0);
 
                         let mode_opts = [
                             (OutputMode::Overwrite, "安全覆盖"),
@@ -846,24 +911,18 @@ impl OxiSlimApp {
                             self.config_dirty = true;
                         }
 
-                        ui.add_space(8.0);
+                        ui.add_space(6.0);
                         match self.config.optimize.output_mode {
                             OutputMode::Overwrite => {
                                 if setting_toggle_row(
                                     ui,
                                     "覆盖前移入回收站",
-                                    "为原图留一份回收站备份",
+                                    "仅体积变小时替换，否则保留原图",
                                     &mut self.config.optimize.move_original_to_trash,
                                     p,
                                 ) {
                                     self.config_dirty = true;
                                 }
-                                ui.add_space(4.0);
-                                ui.label(
-                                    RichText::new("仅当压缩后严格更小时才原子替换，否则保留原文件")
-                                        .size(11.0)
-                                        .color(p.text_muted),
-                                );
                             }
                             OutputMode::Suffix => {
                                 ui.horizontal(|ui| {
@@ -881,19 +940,20 @@ impl OxiSlimApp {
                                         self.config_dirty = true;
                                     }
                                 });
-                                let preview_suffix =
-                                    if self.config.optimize.suffix.trim().is_empty() {
-                                        "_opt"
-                                    } else {
-                                        self.config.optimize.suffix.trim()
-                                    };
-                                ui.label(
-                                    RichText::new(format!(
-                                        "示例：hero.png → hero{preview_suffix}.png"
-                                    ))
-                                    .size(11.0)
-                                    .color(p.text_muted),
-                                );
+                                match validate_suffix(&self.config.optimize.suffix) {
+                                    Ok(preview_suffix) => {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "示例：hero.png → hero{preview_suffix}.png"
+                                            ))
+                                            .size(11.0)
+                                            .color(p.text_muted),
+                                        );
+                                    }
+                                    Err(err) => {
+                                        ui.label(RichText::new(err).size(11.0).color(p.danger));
+                                    }
+                                }
                             }
                             OutputMode::Directory => {
                                 ui.horizontal(|ui| {
@@ -936,8 +996,57 @@ impl OxiSlimApp {
                     });
                 });
 
-                ui.add_space(12.0);
+                // Compact config location & portable mode footer row
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let mode_label = if AppConfig::is_portable() {
+                        "便携模式"
+                    } else {
+                        "标准配置"
+                    };
+                    status_pill(ui, mode_label, p.text_secondary, p.surface_subtle);
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let cfg_dir = AppConfig::config_dir();
+                        let hover_hint = AppConfig::config_path()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default();
+                        let btn = ui
+                            .add_enabled(
+                                cfg_dir.is_some(),
+                                egui::Button::new(
+                                    RichText::new("打开配置目录")
+                                        .size(11.5)
+                                        .color(p.text_secondary),
+                                )
+                                .fill(egui::Color32::TRANSPARENT)
+                                .stroke(Stroke::new(1.0, p.border))
+                                .corner_radius(CornerRadius::same(7))
+                                .min_size(Vec2::new(0.0, 24.0)),
+                            )
+                            .on_hover_text(hover_hint);
+                        if btn.clicked()
+                            && let Some(dir) = cfg_dir
+                        {
+                            let _ = std::fs::create_dir_all(&dir);
+                            open_directory(&dir);
+                        }
+                    });
+                });
+
+                ui.add_space(8.0);
             });
+    }
+
+    fn active_policy_summary(&self) -> String {
+        let opt = &self.config.optimize;
+        let preset = opt.detect_preset().label();
+        let zopfli = if opt.use_zopfli { " + Zopfli" } else { "" };
+        format!(
+            "当前策略：{preset} (-o {}{zopfli}) · {}",
+            opt.level,
+            opt.output_mode.label()
+        )
     }
 
     fn render_workspace(&mut self, ui: &mut Ui, is_hovering_files: bool) {
@@ -945,7 +1054,8 @@ impl OxiSlimApp {
         let ctx = ui.ctx().clone();
 
         if self.items.is_empty() {
-            match hero_dropzone(ui, is_hovering_files, p) {
+            let summary = self.active_policy_summary();
+            match hero_dropzone(ui, is_hovering_files, &summary, p) {
                 HeroAction::PickFiles => self.open_files_dialog(&ctx),
                 HeroAction::PickFolder => self.open_folder_dialog(&ctx),
                 HeroAction::None => {}
@@ -971,38 +1081,26 @@ impl OxiSlimApp {
 
         ui.add_space(2.0);
 
-        // KPI Strip
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
-            kpi_card(
-                ui,
+        // Responsive KPI Strip: single 4-column aligned row on normal widths, clean 2x2 grid when very narrow.
+        let kpi_items = [
+            (
                 "队列进度",
-                &format!("{done_files} / {total_files}"),
+                format!("{done_files} / {total_files}"),
                 p.text_primary,
-                p,
-            );
-            kpi_card(
-                ui,
-                "原始总大小",
-                &format_bytes(total_orig),
-                p.text_primary,
-                p,
-            );
-            kpi_card(
-                ui,
+            ),
+            ("原始总大小", format_bytes(total_orig), p.text_primary),
+            (
                 "当前总大小",
-                &format_bytes(total_after),
+                format_bytes(total_after),
                 if total_saved > 0 {
                     p.accent
                 } else {
                     p.text_primary
                 },
-                p,
-            );
-            kpi_card(
-                ui,
+            ),
+            (
                 "累计节省空间",
-                &format!(
+                format!(
                     "{} (-{:.1}%)",
                     format_bytes(total_saved),
                     total_ratio * 100.0
@@ -1012,32 +1110,74 @@ impl OxiSlimApp {
                 } else {
                     p.text_secondary
                 },
-                p,
-            );
-        });
+            ),
+        ];
 
-        // Contextual warning if Directory mode has no directory selected yet
+        let gap = 10.0;
+        let strip_w = ui.available_width();
+        if strip_w >= 580.0 {
+            let weights = [1.0f32, 1.0, 1.0, 1.45];
+            let weight_sum: f32 = weights.iter().sum();
+            let usable_w = (strip_w - gap * 3.0).max(320.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for ((title, val, color), w) in kpi_items.iter().zip(weights) {
+                    let card_w = usable_w * (w / weight_sum);
+                    kpi_card(ui, title, val, *color, card_w, p);
+                }
+            });
+        } else {
+            let half_w = ((strip_w - gap) * 0.5).max(120.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                for pair in kpi_items.chunks(2) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for (title, val, color) in pair {
+                            kpi_card(ui, title, val, *color, half_w, p);
+                        }
+                    });
+                }
+            });
+        }
+
+        // Contextual warning if Directory mode has no directory selected or Suffix is invalid
         if !self.can_start_output() {
             ui.add_space(8.0);
-            Frame::new()
-                .fill(p.warning_soft)
-                .stroke(Stroke::new(1.0, p.warning))
-                .corner_radius(CornerRadius::same(9))
-                .inner_margin(Margin::symmetric(12, 8))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
+            if let Some(suffix_err) = self.suffix_validation_error() {
+                Frame::new()
+                    .fill(p.danger_soft)
+                    .stroke(Stroke::new(1.0, p.danger))
+                    .corner_radius(CornerRadius::same(9))
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
                         ui.label(
-                            RichText::new("当前输出策略为「指定目录」，请先选择一个目标文件夹")
+                            RichText::new(format!("输出后缀无效：{suffix_err}"))
                                 .size(12.5)
-                                .color(p.warning),
+                                .color(p.danger),
                         );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if secondary_button(ui, "立即选择", p, true).clicked() {
-                                self.open_output_dir_dialog(&ctx);
-                            }
+                    });
+            } else {
+                Frame::new()
+                    .fill(p.warning_soft)
+                    .stroke(Stroke::new(1.0, p.warning))
+                    .corner_radius(CornerRadius::same(9))
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("当前输出策略为「指定目录」，请先选择一个目标文件夹")
+                                    .size(12.5)
+                                    .color(p.warning),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if secondary_button(ui, "立即选择", p, true).clicked() {
+                                    self.open_output_dir_dialog(&ctx);
+                                }
+                            });
                         });
                     });
-                });
+            }
         }
 
         ui.add_space(10.0);
@@ -1052,19 +1192,28 @@ impl OxiSlimApp {
             .corner_radius(CornerRadius::same(11))
             .inner_margin(Margin::symmetric(0, 6))
             .show(ui, |ui| {
-                let avail_height = ui.available_height().max(180.0);
+                // TableBuilder's min/max scroll heights apply only to the scrollable body below
+                // the header, so subtract header height, cell margins, and header line to keep
+                // the last row and card bottom border completely above the footer bar.
+                let header_h = 28.0;
+                let table_style = &ui.visuals().table;
+                let header_overhead = header_h
+                    + table_style.cell_margin.sum().y
+                    + table_style.header_stroke.width
+                    + 4.0;
+                let body_height = (ui.available_height() - header_overhead).max(120.0);
                 TableBuilder::new(ui)
                     .striped(false)
                     .resizable(false)
                     .cell_layout(Layout::left_to_right(Align::Center))
-                    .min_scrolled_height(avail_height)
-                    .max_scroll_height(avail_height)
+                    .min_scrolled_height(body_height)
+                    .max_scroll_height(body_height)
                     .column(Column::remainder().at_least(180.0).clip(true))
                     .column(Column::exact(84.0))
                     .column(Column::exact(156.0))
                     .column(Column::exact(112.0))
                     .column(Column::exact(76.0))
-                    .header(28.0, |mut header| {
+                    .header(header_h, |mut header| {
                         let titles = ["  文件", "状态", "体积变化", "节省", "操作"];
                         for t in titles {
                             header.col(|ui| {
@@ -1267,10 +1416,9 @@ impl OxiSlimApp {
             completed as f32 / total as f32
         };
 
-        Frame::new()
+        let resp = Frame::new()
             .fill(p.surface)
             .inner_margin(Margin::symmetric(16, 10))
-            .stroke(Stroke::new(1.0, p.border))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     // Left: progress bar + status/toast
@@ -1285,6 +1433,8 @@ impl OxiSlimApp {
                             .map(|t| t.elapsed().as_secs_f32())
                             .unwrap_or(0.0);
                         format!("正在优化 {completed} / {total} · {secs:.1}s")
+                    } else if self.scanning_tasks > 0 {
+                        "正在后台扫描 PNG 文件...".to_string()
                     } else if let Some((msg, _)) = &self.toast {
                         msg.clone()
                     } else if total == 0 {
@@ -1316,13 +1466,13 @@ impl OxiSlimApp {
                             let has_pending = self.items.iter().any(|i| {
                                 matches!(i.status, TaskStatus::Pending | TaskStatus::Cancelled)
                             });
-                            let cta_label = if has_pending || self.items.is_empty() {
-                                "开始优化"
+                            let (cta_label, scope) = if has_pending || self.items.is_empty() {
+                                ("开始优化", RunScope::PendingOnly)
                             } else {
-                                "重新优化"
+                                ("重新优化", RunScope::RerunAll)
                             };
                             if primary_button(ui, cta_label, p, can_run).clicked() {
-                                self.launch_pending(&ctx, false);
+                                self.launch_batch(&ctx, scope);
                             }
 
                             if failed > 0
@@ -1334,7 +1484,7 @@ impl OxiSlimApp {
                                 )
                                 .clicked()
                             {
-                                self.launch_pending(&ctx, true);
+                                self.launch_batch(&ctx, RunScope::RetryFailedOnly);
                             }
                         }
 
@@ -1350,6 +1500,11 @@ impl OxiSlimApp {
                     });
                 });
             });
+
+        // Draw only a crisp 1px top hairline divider (no outer edge box)
+        let rect = resp.response.rect;
+        ui.painter()
+            .hline(rect.x_range(), rect.top(), Stroke::new(1.0, p.border));
     }
 }
 
@@ -1379,7 +1534,7 @@ impl eframe::App for OxiSlimApp {
             (hovered, dropped)
         });
         if !dropped_paths.is_empty() {
-            self.ingest_paths(&dropped_paths, &ctx);
+            self.ingest_paths(dropped_paths, &ctx);
         }
 
         // Top Header Bar
@@ -1398,7 +1553,7 @@ impl eframe::App for OxiSlimApp {
 
         // Right Collapsible Settings Sidebar
         let mut sidebar_open = self.config.sidebar_open;
-        egui::Panel::right("oxislim_sidebar")
+        if let Some(side_resp) = egui::Panel::right("oxislim_sidebar")
             .resizable(false)
             .default_size(316.0)
             .min_size(304.0)
@@ -1410,7 +1565,12 @@ impl eframe::App for OxiSlimApp {
             )
             .show_collapsible(ui, &mut sidebar_open, |ui| {
                 self.render_sidebar(ui);
-            });
+            })
+        {
+            let r = side_resp.response.rect;
+            ui.painter()
+                .vline(r.left(), r.y_range(), Stroke::new(1.0, self.palette.border));
+        }
         if sidebar_open != self.config.sidebar_open {
             self.config.sidebar_open = sidebar_open;
             self.config_dirty = true;
@@ -1440,8 +1600,8 @@ impl eframe::App for OxiSlimApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if let Some(batch) = &self.active_batch {
-            batch.cancel();
+        if let Some(mut batch) = self.active_batch.take() {
+            batch.cancel_and_wait(Duration::from_millis(1500));
         }
         let _ = self.config.save();
     }

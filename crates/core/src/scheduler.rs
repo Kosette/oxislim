@@ -1,11 +1,13 @@
 use crate::config::OptimizeConfig;
-use crate::engine::{OptimizeOutcome, optimize_file};
+use crate::engine::{OptimizeOutcome, optimize_file_with_output};
+use crate::io_safe::resolve_batch_output_paths;
 use crossbeam_channel::{Receiver, Sender};
 use rayon::prelude::*;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 /// Unique identifier for a queued optimization job.
 pub type JobId = u64;
@@ -32,6 +34,8 @@ pub enum JobEvent {
 pub struct BatchHandle {
     cancel_flag: Arc<AtomicBool>,
     events_rx: Receiver<JobEvent>,
+    done_signal: Arc<(Mutex<bool>, Condvar)>,
+    join_handle: Option<JoinHandle<()>>,
 }
 
 impl BatchHandle {
@@ -44,6 +48,33 @@ impl BatchHandle {
         self.cancel_flag.load(Ordering::SeqCst)
     }
 
+    /// Cancels remaining queued tasks and waits up to `timeout` for in-flight writes to settle
+    /// cleanly on shutdown, preventing stray `.oxislim_tmp_*.png` artifacts.
+    pub fn cancel_and_wait(&mut self, timeout: Duration) {
+        self.cancel();
+        let (lock, cvar) = &*self.done_signal;
+        let deadline = Instant::now() + timeout;
+        let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*finished {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (guard, wait_res) = cvar
+                .wait_timeout(finished, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            finished = guard;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
+        let is_done = *finished;
+        drop(finished);
+
+        if is_done && let Some(handle) = self.join_handle.take() {
+            let _ = handle.join();
+        }
+    }
+
     /// Non-blocking iterator draining all currently available events for the UI frame.
     pub fn try_iter(&self) -> impl Iterator<Item = JobEvent> + '_ {
         self.events_rx.try_iter()
@@ -52,30 +83,37 @@ impl BatchHandle {
 
 /// Spawns a non-blocking optimization batch using a dedicated `rayon::ThreadPool`.
 ///
-/// Running both the outer file loop and `oxipng`'s internal rayon passes inside the same pool
-/// prevents thread oversubscription while keeping 1 core free for smooth UI repainting.
+/// Pre-resolves collision-free destination paths across the batch and runs both the outer file
+/// loop and `oxipng`'s internal rayon passes inside the same pool to prevent thread oversubscription.
 pub fn start_batch(
     jobs: Vec<JobRequest>,
     cfg: OptimizeConfig,
     on_notify: Arc<dyn Fn() + Send + Sync>,
-) -> BatchHandle {
+) -> Result<BatchHandle, std::io::Error> {
     let cancel_flag = Arc::new(AtomicBool::new(false));
+    let done_signal = Arc::new((Mutex::new(false), Condvar::new()));
     let (tx, rx) = crossbeam_channel::unbounded::<JobEvent>();
 
     let cancel_bg = Arc::clone(&cancel_flag);
+    let done_bg = Arc::clone(&done_signal);
     let threads = cfg.effective_threads();
 
-    thread::Builder::new()
+    let join_handle = thread::Builder::new()
         .name("oxislim-scheduler".to_string())
         .spawn(move || {
             run_batch_worker(jobs, cfg, threads, cancel_bg, tx, on_notify);
-        })
-        .expect("failed to spawn oxislim-scheduler thread");
+            let (lock, cvar) = &*done_bg;
+            let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *finished = true;
+            cvar.notify_all();
+        })?;
 
-    BatchHandle {
+    Ok(BatchHandle {
         cancel_flag,
         events_rx: rx,
-    }
+        done_signal,
+        join_handle: Some(join_handle),
+    })
 }
 
 fn emit(tx: &Sender<JobEvent>, notify: &Arc<dyn Fn() + Send + Sync>, event: JobEvent) {
@@ -91,13 +129,40 @@ fn run_batch_worker(
     tx: Sender<JobEvent>,
     notify: Arc<dyn Fn() + Send + Sync>,
 ) {
+    // Pre-compute collision-free output paths so concurrent workers in flat directory mode
+    // never race on or silently overwrite duplicate filenames.
+    let path_pairs: Vec<(PathBuf, Option<PathBuf>)> = jobs
+        .iter()
+        .map(|j| (j.path.clone(), j.root_dir.clone()))
+        .collect();
+    let planned_outputs = match resolve_batch_output_paths(&path_pairs, &cfg) {
+        Ok(paths) => paths,
+        Err(err) => {
+            let msg = err.to_string();
+            for job in jobs {
+                emit(
+                    &tx,
+                    &notify,
+                    JobEvent::Failed {
+                        id: job.id,
+                        error: msg.clone(),
+                    },
+                );
+            }
+            emit(&tx, &notify, JobEvent::BatchCompleted { cancelled: false });
+            return;
+        }
+    };
+
+    let planned_jobs: Vec<(JobRequest, PathBuf)> = jobs.into_iter().zip(planned_outputs).collect();
+
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .thread_name(|i| format!("oxislim-worker-{i}"))
         .build();
 
     let run_work = || {
-        jobs.into_par_iter().for_each(|job| {
+        planned_jobs.into_par_iter().for_each(|(job, output_path)| {
             if cancel.load(Ordering::SeqCst) {
                 emit(&tx, &notify, JobEvent::Cancelled { id: job.id });
                 return;
@@ -105,7 +170,12 @@ fn run_batch_worker(
 
             emit(&tx, &notify, JobEvent::Started { id: job.id });
 
-            match optimize_file(&job.path, job.root_dir.as_deref(), &cfg) {
+            match optimize_file_with_output(
+                &job.path,
+                job.root_dir.as_deref(),
+                Some(&output_path),
+                &cfg,
+            ) {
                 Ok(outcome) => {
                     emit(
                         &tx,

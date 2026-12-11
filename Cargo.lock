@@ -2225,7 +2225,7 @@ dependencies = [
 
 [[package]]
 name = "oxislim"
-version = "0.1.0"
+version = "0.1.4"
 dependencies = [
  "crossbeam-channel",
  "eframe",
@@ -2238,7 +2238,7 @@ dependencies = [
 
 [[package]]
 name = "oxislim-core"
-version = "0.1.0"
+version = "0.1.4"
 dependencies = [
  "crossbeam-channel",
  "directories",

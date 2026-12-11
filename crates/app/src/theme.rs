@@ -1,4 +1,7 @@
-use egui::{Color32, CornerRadius, FontId, Shadow, Stroke, Style, TextStyle, Vec2, Visuals};
+use egui::{
+    Color32, CornerRadius, FontId, Shadow, Stroke, Style, SystemTheme, TextStyle, Vec2,
+    ViewportCommand, Visuals,
+};
 use oxislim_core::ThemePreference;
 
 /// Harmonized semantic color tokens for a modern, non-engineer desktop aesthetic.
@@ -9,6 +12,7 @@ pub struct Palette {
     pub surface: Color32,
     pub surface_subtle: Color32,
     pub surface_hover: Color32,
+    pub slider_track: Color32,
     pub border: Color32,
     pub border_strong: Color32,
     pub text_primary: Color32,
@@ -41,6 +45,7 @@ impl Palette {
             surface: Color32::from_rgb(255, 255, 255),
             surface_subtle: Color32::from_rgb(238, 242, 248),
             surface_hover: Color32::from_rgb(231, 237, 246),
+            slider_track: Color32::from_rgb(206, 217, 232),
             border: Color32::from_rgb(224, 231, 240),
             border_strong: Color32::from_rgb(198, 209, 224),
             text_primary: Color32::from_rgb(15, 23, 42),
@@ -66,6 +71,7 @@ impl Palette {
             surface: Color32::from_rgb(22, 28, 38),
             surface_subtle: Color32::from_rgb(31, 39, 53),
             surface_hover: Color32::from_rgb(39, 49, 66),
+            slider_track: Color32::from_rgb(58, 72, 95),
             border: Color32::from_rgb(41, 51, 69),
             border_strong: Color32::from_rgb(58, 72, 96),
             text_primary: Color32::from_rgb(241, 245, 249),
@@ -85,7 +91,15 @@ impl Palette {
     }
 }
 
-/// Applies the customized modern `egui` visual style, typography, and spacing.
+/// Maps `ThemePreference` to `egui::SystemTheme` for native OS titlebar synchronization.
+pub fn to_system_theme(theme: ThemePreference) -> SystemTheme {
+    match theme {
+        ThemePreference::Light => SystemTheme::Light,
+        ThemePreference::Dark => SystemTheme::Dark,
+    }
+}
+
+/// Applies the customized modern `egui` visual style, typography, spacing, and native titlebar theme.
 pub fn apply_theme(ctx: &egui::Context, theme: ThemePreference) -> Palette {
     let p = Palette::from_theme(theme);
 
@@ -131,8 +145,8 @@ pub fn apply_theme(ctx: &egui::Context, theme: ThemePreference) -> Palette {
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text_secondary);
     visuals.widgets.noninteractive.corner_radius = CornerRadius::same(7);
 
-    // Inactive controls
-    visuals.widgets.inactive.bg_fill = p.surface;
+    // Inactive controls (subtle fill keeps native controls visible on cards)
+    visuals.widgets.inactive.bg_fill = p.surface_subtle;
     visuals.widgets.inactive.weak_bg_fill = p.surface_subtle;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, p.text_primary);
@@ -165,10 +179,10 @@ pub fn apply_theme(ctx: &egui::Context, theme: ThemePreference) -> Palette {
         visuals,
         ..Default::default()
     };
-    style.spacing.item_spacing = Vec2::new(8.0, 8.0);
+    style.spacing.item_spacing = Vec2::new(8.0, 7.0);
     style.spacing.button_padding = Vec2::new(12.0, 6.0);
     style.spacing.interact_size = Vec2::new(36.0, 28.0);
-    style.spacing.slider_width = 148.0;
+    style.spacing.slider_width = 160.0;
     style.spacing.indent = 14.0;
     style.spacing.scroll = egui::style::ScrollStyle::thin();
 
@@ -188,5 +202,6 @@ pub fn apply_theme(ctx: &egui::Context, theme: ThemePreference) -> Palette {
     };
     ctx.set_theme(egui_theme);
     ctx.set_style_of(egui_theme, style);
+    ctx.send_viewport_cmd(ViewportCommand::SetTheme(to_system_theme(theme)));
     p
 }

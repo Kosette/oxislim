@@ -1,5 +1,7 @@
 use crate::config::{InterlaceMode, OptimizeConfig, OutputMode, StripMode};
-use crate::io_safe::{IoSafeError, has_png_magic, resolve_output_path, write_optimized_safely};
+use crate::io_safe::{
+    IoSafeError, format_bytes, has_png_magic, resolve_output_path, write_optimized_safely,
+};
 use oxipng::{Deflater, Options, StripChunks, ZopfliOptions};
 use std::fs;
 use std::num::NonZeroU64;
@@ -7,10 +9,20 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
+/// Safety cap on raw input PNG file size (512 MiB) before reading into memory.
+pub const DEFAULT_MAX_INPUT_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Safety cap on decompressed IDAT pixel buffer size (512 MiB) to mitigate PNG decompression bombs.
+pub const DEFAULT_MAX_DECOMPRESSED_BYTES: usize = 512 * 1024 * 1024;
+
 #[derive(Debug, Error)]
 pub enum EngineError {
     #[error("不是有效的 PNG 文件（文件头校验失败）")]
     InvalidPngHeader,
+    #[error("输入文件过大（{}，超过安全上限 {}）", format_bytes(*.size), format_bytes(*.limit))]
+    FileTooLarge { size: u64, limit: u64 },
+    #[error("输入路径不是常规文件")]
+    NotRegularFile,
     #[error("文件读写失败: {0}")]
     Io(#[from] IoSafeError),
     #[error("oxipng 优化失败: {0}")]
@@ -53,7 +65,7 @@ impl OptimizeOutcome {
     }
 }
 
-/// Converts UI `OptimizeConfig` into `oxipng::Options`.
+/// Converts UI `OptimizeConfig` into `oxipng::Options` with decompression-bomb protection enabled.
 pub fn build_oxipng_options(cfg: &OptimizeConfig) -> Options {
     let mut opts = Options::from_preset(cfg.level.min(6));
 
@@ -75,6 +87,7 @@ pub fn build_oxipng_options(cfg: &OptimizeConfig) -> Options {
     opts.palette_reduction = cfg.palette_reduction;
     opts.grayscale_reduction = cfg.grayscale_reduction;
     opts.fast_evaluation = cfg.fast_evaluation;
+    opts.max_decompressed_size = Some(DEFAULT_MAX_DECOMPRESSED_BYTES);
 
     if cfg.use_zopfli {
         let iters = u64::from(cfg.zopfli_iterations.max(1));
@@ -94,12 +107,16 @@ pub fn inspect_png_metadata(bytes: &[u8]) -> Option<PngMetadata> {
     if !has_png_magic(bytes) || bytes.len() < 33 {
         return None;
     }
-    // First chunk must be IHDR (length=13 at offset 8..12, type at 12..16, data at 16..29).
-    if &bytes[12..16] != b"IHDR" {
+    // PNG spec mandates the first chunk is IHDR with exact data length 13.
+    let ihdr_len = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    if ihdr_len != 13 || &bytes[12..16] != b"IHDR" {
         return None;
     }
     let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
     let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    if width == 0 || height == 0 {
+        return None;
+    }
     let bit_depth = bytes[24];
     let color_type = match bytes[25] {
         0 => "灰度",
@@ -145,15 +162,41 @@ pub fn inspect_png_metadata(bytes: &[u8]) -> Option<PngMetadata> {
 }
 
 /// Optimizes a single PNG file on disk using `oxipng::optimize_from_memory` and writes output safely.
-///
-/// Designed to run inside a shared `rayon::ThreadPool` so both batch file parallelism and
-/// `oxipng`'s internal filter/deflate parallelism cooperate via work-stealing without oversubscription.
 pub fn optimize_file(
     src: &Path,
     root_dir: Option<&Path>,
     cfg: &OptimizeConfig,
 ) -> Result<OptimizeOutcome, EngineError> {
+    optimize_file_with_output(src, root_dir, None, cfg)
+}
+
+/// Optimizes a single PNG file with an optional pre-resolved collision-free output path.
+///
+/// Designed to run inside a shared `rayon::ThreadPool` so both batch file parallelism and
+/// `oxipng`'s internal filter/deflate parallelism cooperate via work-stealing without oversubscription.
+pub fn optimize_file_with_output(
+    src: &Path,
+    root_dir: Option<&Path>,
+    output_override: Option<&Path>,
+    cfg: &OptimizeConfig,
+) -> Result<OptimizeOutcome, EngineError> {
     let start = Instant::now();
+
+    let meta = fs::metadata(src).map_err(IoSafeError::ReadFailed)?;
+    if !meta.is_file() {
+        return Err(EngineError::NotRegularFile);
+    }
+    if meta.len() > DEFAULT_MAX_INPUT_BYTES {
+        return Err(EngineError::FileTooLarge {
+            size: meta.len(),
+            limit: DEFAULT_MAX_INPUT_BYTES,
+        });
+    }
+
+    let output_path = match output_override {
+        Some(p) => p.to_path_buf(),
+        None => resolve_output_path(src, root_dir, cfg)?,
+    };
 
     let input_bytes = fs::read(src).map_err(IoSafeError::ReadFailed)?;
     let original_size = input_bytes.len() as u64;
@@ -163,7 +206,6 @@ pub fn optimize_file(
     }
 
     let metadata = inspect_png_metadata(&input_bytes);
-    let output_path = resolve_output_path(src, root_dir, cfg)?;
     let oxipng_opts = build_oxipng_options(cfg);
 
     let optimized_bytes = oxipng::optimize_from_memory(&input_bytes, &oxipng_opts)?;
