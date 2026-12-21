@@ -1,9 +1,10 @@
-use crate::config::{InterlaceMode, OptimizeConfig, OutputMode, StripMode};
+use crate::config::{CompressionMode, InterlaceMode, OptimizeConfig, OutputMode, StripMode};
 use crate::io_safe::{
-    IoSafeError, format_bytes, has_png_magic, resolve_output_path, write_optimized_safely,
+    IoSafeError, ReadSequentialError, format_bytes, has_png_magic, read_file_sequential,
+    resolve_output_path, write_optimized_safely,
 };
+use crate::lossy::{LossyError, QuantizeOutcome, quantize_png_to_indexed};
 use oxipng::{Deflater, Options, StripChunks, ZopfliOptions};
-use std::fs;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -25,6 +26,8 @@ pub enum EngineError {
     NotRegularFile,
     #[error("文件读写失败: {0}")]
     Io(#[from] IoSafeError),
+    #[error("有损量化失败: {0}")]
+    Lossy(#[from] LossyError),
     #[error("oxipng 优化失败: {0}")]
     Oxipng(#[from] oxipng::PngError),
 }
@@ -40,6 +43,52 @@ pub struct PngMetadata {
     pub is_apng: bool,
 }
 
+/// Describes which compression strategy produced the final output bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompressionKind {
+    /// Standard pure-lossless `oxipng` optimization.
+    Lossless,
+    /// Lossy palette quantization (`imagequant`) followed by `oxipng` lossless refinement.
+    Lossy {
+        palette_colors: u16,
+        quality_score: Option<u8>,
+    },
+    /// Lossy mode requested, but image could not meet `min_quality`; fell back to pure lossless.
+    LossyFallbackQuality,
+    /// Lossy mode requested, but APNG animation was detected; protected via pure lossless.
+    LossyFallbackApng,
+    /// Lossy output was not smaller than pure lossless; kept the smaller lossless output.
+    LossyFallbackSize,
+}
+
+impl CompressionKind {
+    /// Compact UI badge/subtitle text summarizing the effective compression path.
+    pub fn short_label(self) -> String {
+        match self {
+            CompressionKind::Lossless => "无损".to_string(),
+            CompressionKind::Lossy {
+                palette_colors,
+                quality_score,
+            } => match quality_score {
+                Some(q) => format!("有损 · {palette_colors}色 · Q{q}"),
+                None => format!("有损 · {palette_colors}色"),
+            },
+            CompressionKind::LossyFallbackQuality => "画质保护·已回退无损".to_string(),
+            CompressionKind::LossyFallbackApng => "APNG·自动无损".to_string(),
+            CompressionKind::LossyFallbackSize => "无损更小·已回退".to_string(),
+        }
+    }
+
+    pub fn is_fallback(self) -> bool {
+        matches!(
+            self,
+            CompressionKind::LossyFallbackQuality
+                | CompressionKind::LossyFallbackApng
+                | CompressionKind::LossyFallbackSize
+        )
+    }
+}
+
 /// Result of optimizing a single PNG file.
 #[derive(Debug, Clone)]
 pub struct OptimizeOutcome {
@@ -49,6 +98,7 @@ pub struct OptimizeOutcome {
     pub already_optimal: bool,
     pub elapsed: Duration,
     pub metadata: Option<PngMetadata>,
+    pub compression_kind: CompressionKind,
 }
 
 impl OptimizeOutcome {
@@ -161,7 +211,7 @@ pub fn inspect_png_metadata(bytes: &[u8]) -> Option<PngMetadata> {
     })
 }
 
-/// Optimizes a single PNG file on disk using `oxipng::optimize_from_memory` and writes output safely.
+/// Optimizes a single PNG file on disk using the configured lossless or lossy+lossless pipeline.
 pub fn optimize_file(
     src: &Path,
     root_dir: Option<&Path>,
@@ -172,8 +222,8 @@ pub fn optimize_file(
 
 /// Optimizes a single PNG file with an optional pre-resolved collision-free output path.
 ///
-/// Designed to run inside a shared `rayon::ThreadPool` so both batch file parallelism and
-/// `oxipng`'s internal filter/deflate parallelism cooperate via work-stealing without oversubscription.
+/// Designed to run inside a shared `rayon::ThreadPool` so batch file parallelism, `imagequant`,
+/// and `oxipng`'s internal filter/deflate passes cooperate via work-stealing without oversubscription.
 pub fn optimize_file_with_output(
     src: &Path,
     root_dir: Option<&Path>,
@@ -182,23 +232,20 @@ pub fn optimize_file_with_output(
 ) -> Result<OptimizeOutcome, EngineError> {
     let start = Instant::now();
 
-    let meta = fs::metadata(src).map_err(IoSafeError::ReadFailed)?;
-    if !meta.is_file() {
-        return Err(EngineError::NotRegularFile);
-    }
-    if meta.len() > DEFAULT_MAX_INPUT_BYTES {
-        return Err(EngineError::FileTooLarge {
-            size: meta.len(),
-            limit: DEFAULT_MAX_INPUT_BYTES,
-        });
-    }
-
     let output_path = match output_override {
         Some(p) => p.to_path_buf(),
         None => resolve_output_path(src, root_dir, cfg)?,
     };
 
-    let input_bytes = fs::read(src).map_err(IoSafeError::ReadFailed)?;
+    // Single handle open + metadata fetch + sequential read (eliminates redundant NTFS syscalls).
+    let (input_bytes, src_meta) =
+        read_file_sequential(src, DEFAULT_MAX_INPUT_BYTES).map_err(|err| match err {
+            ReadSequentialError::NotRegularFile => EngineError::NotRegularFile,
+            ReadSequentialError::TooLarge { size, limit } => {
+                EngineError::FileTooLarge { size, limit }
+            }
+            ReadSequentialError::Io(io) => EngineError::Io(IoSafeError::ReadFailed(io)),
+        })?;
     let original_size = input_bytes.len() as u64;
 
     if !has_png_magic(&input_bytes) {
@@ -208,13 +255,64 @@ pub fn optimize_file_with_output(
     let metadata = inspect_png_metadata(&input_bytes);
     let oxipng_opts = build_oxipng_options(cfg);
 
-    let optimized_bytes = oxipng::optimize_from_memory(&input_bytes, &oxipng_opts)?;
+    let (optimized_bytes, compression_kind) = match cfg.mode {
+        CompressionMode::Lossless => {
+            let bytes = oxipng::optimize_from_memory(&input_bytes, &oxipng_opts)?;
+            (bytes, CompressionKind::Lossless)
+        }
+        CompressionMode::Lossy => {
+            if metadata.as_ref().is_some_and(|m| m.is_apng) {
+                // Protect animated PNGs from single-frame palette quantization.
+                let bytes = oxipng::optimize_from_memory(&input_bytes, &oxipng_opts)?;
+                (bytes, CompressionKind::LossyFallbackApng)
+            } else {
+                match quantize_png_to_indexed(&input_bytes, &cfg.lossy, cfg.strip)? {
+                    QuantizeOutcome::SkippedQualityTooLow => {
+                        let bytes = oxipng::optimize_from_memory(&input_bytes, &oxipng_opts)?;
+                        (bytes, CompressionKind::LossyFallbackQuality)
+                    }
+                    QuantizeOutcome::Quantized {
+                        png_bytes,
+                        palette_colors,
+                        quality_score,
+                    } => {
+                        let lossy_opt = oxipng::optimize_from_memory(&png_bytes, &oxipng_opts)?;
+                        if (lossy_opt.len() as u64) < original_size {
+                            (
+                                lossy_opt,
+                                CompressionKind::Lossy {
+                                    palette_colors,
+                                    quality_score,
+                                },
+                            )
+                        } else {
+                            // Quantized output did not shrink below original; try pure lossless instead.
+                            let lossless_opt =
+                                oxipng::optimize_from_memory(&input_bytes, &oxipng_opts)?;
+                            if lossless_opt.len() < lossy_opt.len() {
+                                (lossless_opt, CompressionKind::LossyFallbackSize)
+                            } else {
+                                (
+                                    lossy_opt,
+                                    CompressionKind::Lossy {
+                                        palette_colors,
+                                        quality_score,
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
     let optimized_size = optimized_bytes.len() as u64;
 
     // Release input buffer early when not needed for fallback copy.
     if optimized_size < original_size {
         drop(input_bytes);
-        write_optimized_safely(src, &output_path, &optimized_bytes, cfg)?;
+        write_optimized_safely(src, &output_path, &optimized_bytes, Some(&src_meta), cfg)?;
         Ok(OptimizeOutcome {
             original_size,
             optimized_size,
@@ -222,11 +320,12 @@ pub fn optimize_file_with_output(
             already_optimal: false,
             elapsed: start.elapsed(),
             metadata,
+            compression_kind,
         })
     } else {
         // Output did not shrink: never overwrite original; for Suffix/Directory modes, copy original bytes.
         if cfg.output_mode != OutputMode::Overwrite && output_path != src {
-            write_optimized_safely(src, &output_path, &input_bytes, cfg)?;
+            write_optimized_safely(src, &output_path, &input_bytes, Some(&src_meta), cfg)?;
         }
         Ok(OptimizeOutcome {
             original_size,
@@ -235,6 +334,7 @@ pub fn optimize_file_with_output(
             already_optimal: true,
             elapsed: start.elapsed(),
             metadata,
+            compression_kind,
         })
     }
 }

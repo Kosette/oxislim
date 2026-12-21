@@ -36,7 +36,7 @@ fn main() -> eframe::Result {
     let height = win.height.clamp(520.0, 1600.0);
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("OxiSlim — 无损 PNG 优化")
+        .with_title("OxiSlim — PNG 无损 / 有损优化")
         .with_app_id("io.oxislim.app")
         .with_inner_size([width, height])
         .with_min_inner_size([780.0, 520.0])

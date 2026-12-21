@@ -7,9 +7,9 @@ fn main() {
         res.set("ProductName", "OxiSlim");
         res.set(
             "FileDescription",
-            "OxiSlim — 轻量高效的 PNG 无损压缩优化工具",
+            "OxiSlim — 轻量高效的 PNG 无损/有损压缩优化工具",
         );
-        res.set("LegalCopyright", "MIT OR Apache-2.0");
+        res.set("LegalCopyright", "GPL-3.0-or-later");
         res.set_manifest(
             r#"
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">

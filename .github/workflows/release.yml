@@ -17,12 +17,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux graphics and font dev libraries
+      - name: Install Linux graphics dev libraries
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config \
-            libfontconfig1-dev \
             libxkbcommon-dev \
             libwayland-dev \
             libgl1-mesa-dev
@@ -37,8 +36,11 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Run Clippy
+      - name: Run Clippy (default features)
         run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Clippy (optional a11y feature)
+        run: cargo clippy -p oxislim --features a11y --all-targets -- -D warnings
 
       - name: Run tests
         run: cargo test --workspace
@@ -58,7 +60,7 @@ jobs:
           - os: windows-11-arm
             target: aarch64-pc-windows-msvc
             artifact: oxislim-windows-aarch64.exe
-            bin: target/aarch64-pc-windows-msvc/release/oxislim.exe
+            bin: target/aarch64-pc-windows-aarch64/release/oxislim.exe
           - os: macos-latest
             target: aarch64-apple-darwin
             artifact: oxislim-macos-aarch64
@@ -72,13 +74,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux graphics and font dev libraries
+      - name: Install Linux graphics dev libraries
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config \
-            libfontconfig1-dev \
             libxkbcommon-dev \
             libwayland-dev \
             libgl1-mesa-dev

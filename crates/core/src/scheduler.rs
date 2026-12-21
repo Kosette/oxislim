@@ -1,10 +1,10 @@
-use crate::config::OptimizeConfig;
+use crate::config::{CompressionMode, OptimizeConfig};
 use crate::engine::{OptimizeOutcome, optimize_file_with_output};
 use crate::io_safe::resolve_batch_output_paths;
-use crossbeam_channel::{Receiver, Sender};
 use rayon::prelude::*;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -49,7 +49,7 @@ impl BatchHandle {
     }
 
     /// Cancels remaining queued tasks and waits up to `timeout` for in-flight writes to settle
-    /// cleanly on shutdown, preventing stray `.oxislim_tmp_*.png` artifacts.
+    /// cleanly on shutdown, preventing stray `.oxtmp` artifacts.
     pub fn cancel_and_wait(&mut self, timeout: Duration) {
         self.cancel();
         let (lock, cvar) = &*self.done_signal;
@@ -81,10 +81,48 @@ impl BatchHandle {
     }
 }
 
+/// Lightweight RAII semaphore bounding concurrent in-flight files in lossy mode so high-core CPUs
+/// do not decode 16+ large RGBA images simultaneously while inner `imagequant`/`oxipng` passes
+/// still utilize the entire shared `rayon` pool.
+struct ConcurrencyLimiter {
+    state: Mutex<usize>,
+    cvar: Condvar,
+}
+
+impl ConcurrencyLimiter {
+    fn new(max_inflight: usize) -> Self {
+        Self {
+            state: Mutex::new(max_inflight.max(1)),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) -> LimiterPermit<'_> {
+        let mut avail = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while *avail == 0 {
+            avail = self.cvar.wait(avail).unwrap_or_else(|e| e.into_inner());
+        }
+        *avail -= 1;
+        LimiterPermit { limiter: self }
+    }
+}
+
+struct LimiterPermit<'a> {
+    limiter: &'a ConcurrencyLimiter,
+}
+
+impl Drop for LimiterPermit<'_> {
+    fn drop(&mut self) {
+        let mut avail = self.limiter.state.lock().unwrap_or_else(|e| e.into_inner());
+        *avail += 1;
+        self.limiter.cvar.notify_one();
+    }
+}
+
 /// Spawns a non-blocking optimization batch using a dedicated `rayon::ThreadPool`.
 ///
-/// Pre-resolves collision-free destination paths across the batch and runs both the outer file
-/// loop and `oxipng`'s internal rayon passes inside the same pool to prevent thread oversubscription.
+/// Pre-resolves collision-free destination paths across the batch and runs the outer file loop,
+/// `imagequant`, and `oxipng`'s internal rayon passes inside the same pool to prevent oversubscription.
 pub fn start_batch(
     jobs: Vec<JobRequest>,
     cfg: OptimizeConfig,
@@ -92,7 +130,7 @@ pub fn start_batch(
 ) -> Result<BatchHandle, std::io::Error> {
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let done_signal = Arc::new((Mutex::new(false), Condvar::new()));
-    let (tx, rx) = crossbeam_channel::unbounded::<JobEvent>();
+    let (tx, rx) = mpsc::channel::<JobEvent>();
 
     let cancel_bg = Arc::clone(&cancel_flag);
     let done_bg = Arc::clone(&done_signal);
@@ -156,6 +194,10 @@ fn run_batch_worker(
 
     let planned_jobs: Vec<(JobRequest, PathBuf)> = jobs.into_iter().zip(planned_outputs).collect();
 
+    // Bound simultaneous in-flight RGBA decodes in lossy mode to keep peak RAM & random disk I/O low.
+    let lossy_limiter =
+        (cfg.mode == CompressionMode::Lossy).then(|| ConcurrencyLimiter::new(threads.clamp(1, 4)));
+
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .thread_name(|i| format!("oxislim-worker-{i}"))
@@ -163,6 +205,13 @@ fn run_batch_worker(
 
     let run_work = || {
         planned_jobs.into_par_iter().for_each(|(job, output_path)| {
+            if cancel.load(Ordering::SeqCst) {
+                emit(&tx, &notify, JobEvent::Cancelled { id: job.id });
+                return;
+            }
+
+            let _permit = lossy_limiter.as_ref().map(ConcurrencyLimiter::acquire);
+
             if cancel.load(Ordering::SeqCst) {
                 emit(&tx, &notify, JobEvent::Cancelled { id: job.id });
                 return;

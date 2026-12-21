@@ -51,45 +51,109 @@ pub fn has_png_magic(bytes: &[u8]) -> bool {
 }
 
 /// Recursively collects PNG/APNG files from a list of dropped or selected file/directory paths.
+///
+/// Optimized for NTFS: checks extension & `DirEntry::file_type()` in memory before touching disk,
+/// canonicalizes only top-level roots, and reuses `WalkDir`'s cached metadata (`WIN32_FIND_DATAW`).
 pub fn collect_png_files(inputs: &[PathBuf]) -> Vec<DiscoveredFile> {
     let mut seen = HashSet::new();
     let mut results = Vec::new();
 
     for input in inputs {
-        if input.is_dir() {
-            let root = input.clone();
-            for entry in WalkDir::new(input)
+        let canon_input = fs::canonicalize(input).unwrap_or_else(|_| input.clone());
+        let Ok(top_meta) = fs::metadata(&canon_input) else {
+            continue;
+        };
+
+        if top_meta.is_dir() {
+            let root = canon_input;
+            for entry in WalkDir::new(&root)
                 .follow_links(false)
                 .into_iter()
                 .filter_map(Result::ok)
             {
+                if !entry.file_type().is_file() {
+                    continue;
+                }
                 let path = entry.path();
-                if path.is_file() && is_png_extension(path) {
-                    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-                    if seen.insert(canonical) {
-                        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                        results.push(DiscoveredFile {
-                            path: path.to_path_buf(),
-                            root_dir: Some(root.clone()),
-                            size,
-                        });
-                    }
+                if !is_png_extension(path) {
+                    continue;
+                }
+                if seen.insert(path_dedup_key(path)) {
+                    let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    results.push(DiscoveredFile {
+                        path: path.to_path_buf(),
+                        root_dir: Some(root.clone()),
+                        size,
+                    });
                 }
             }
-        } else if input.is_file() && is_png_extension(input) {
-            let canonical = fs::canonicalize(input).unwrap_or_else(|_| input.clone());
-            if seen.insert(canonical) {
-                let size = fs::metadata(input).map(|m| m.len()).unwrap_or(0);
-                results.push(DiscoveredFile {
-                    path: input.clone(),
-                    root_dir: None,
-                    size,
-                });
-            }
+        } else if top_meta.is_file()
+            && is_png_extension(&canon_input)
+            && seen.insert(path_dedup_key(&canon_input))
+        {
+            results.push(DiscoveredFile {
+                path: canon_input,
+                root_dir: None,
+                size: top_meta.len(),
+            });
         }
     }
 
     results
+}
+
+/// Reads a regular file in a single open+metadata+read pass, hinting sequential I/O on Windows NTFS
+/// (`FILE_FLAG_SEQUENTIAL_SCAN`) to maximize cache read-ahead and avoid redundant metadata syscalls.
+pub fn read_file_sequential(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<(Vec<u8>, fs::Metadata), ReadSequentialError> {
+    use std::io::Read;
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_SEQUENTIAL_SCAN (0x0800_0000) hints NTFS Cache Manager for single-pass reads.
+        const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+        opts.custom_flags(FILE_FLAG_SEQUENTIAL_SCAN);
+    }
+
+    let file = opts.open(path).map_err(ReadSequentialError::Io)?;
+    let meta = file.metadata().map_err(ReadSequentialError::Io)?;
+    if !meta.is_file() {
+        return Err(ReadSequentialError::NotRegularFile);
+    }
+    let declared_len = meta.len();
+    if declared_len > max_bytes {
+        return Err(ReadSequentialError::TooLarge {
+            size: declared_len,
+            limit: max_bytes,
+        });
+    }
+
+    let mut buf = Vec::with_capacity(declared_len as usize);
+    // Cap read to max_bytes + 1 so a file growing concurrently cannot bypass the memory limit.
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    limited
+        .read_to_end(&mut buf)
+        .map_err(ReadSequentialError::Io)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(ReadSequentialError::TooLarge {
+            size: buf.len() as u64,
+            limit: max_bytes,
+        });
+    }
+
+    Ok((buf, meta))
+}
+
+#[derive(Debug)]
+pub enum ReadSequentialError {
+    NotRegularFile,
+    TooLarge { size: u64, limit: u64 },
+    Io(std::io::Error),
 }
 
 /// Computes the destination path for a given source file under the active `OptimizeConfig`.
@@ -182,7 +246,10 @@ pub fn resolve_batch_output_paths(
     Ok(resolved)
 }
 
-/// Allocates a unique sibling path with `O_CREAT | O_EXCL` (`create_new`) semantics.
+/// Allocates a unique sibling temp file with `O_CREAT | O_EXCL` (`create_new`) semantics.
+///
+/// Uses a non-`.png` extension (`.oxtmp`) so Windows Explorer thumbnailers and Search indexers
+/// do not eagerly lock the temporary file before atomic rename.
 fn create_unique_temp_file(
     parent: &Path,
     prefix: &str,
@@ -195,7 +262,7 @@ fn create_unique_temp_file(
 
     for _ in 0..64 {
         let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".oxislim_{prefix}_{pid}_{seq}_{nanos}.png"));
+        let candidate = parent.join(format!("~oxislim_{prefix}_{pid}_{seq}_{nanos}.oxtmp"));
         match OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -213,7 +280,7 @@ fn create_unique_temp_file(
     ))
 }
 
-/// Generates a unique sibling backup path name for Windows safe two-step swap.
+/// Generates a unique sibling backup path name for Windows fallback two-step swap.
 #[cfg(windows)]
 fn unique_backup_path(parent: &Path) -> PathBuf {
     let pid = std::process::id();
@@ -222,7 +289,7 @@ fn unique_backup_path(parent: &Path) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    parent.join(format!(".oxislim_bak_{pid}_{seq}_{nanos}.png"))
+    parent.join(format!("~oxislim_bak_{pid}_{seq}_{nanos}.oxtmp"))
 }
 
 /// Renames `from` to `to`, with short exponential backoff on Windows to survive transient
@@ -230,7 +297,7 @@ fn unique_backup_path(parent: &Path) -> PathBuf {
 fn rename_with_retry(from: &Path, to: &Path) -> Result<(), std::io::Error> {
     #[cfg(windows)]
     {
-        const DELAYS_MS: [u64; 3] = [40, 80, 160];
+        const DELAYS_MS: [u64; 4] = [20, 50, 100, 200];
         for (attempt, delay) in DELAYS_MS.iter().enumerate() {
             match fs::rename(from, to) {
                 Ok(()) => return Ok(()),
@@ -254,34 +321,44 @@ fn rename_with_retry(from: &Path, to: &Path) -> Result<(), std::io::Error> {
     }
 }
 
-/// Safely writes optimized bytes to `dst` using an exclusively created same-directory temp file
+/// Safely writes optimized bytes to `dst` using an exclusively created same-directory `.oxtmp` file
 /// and atomic replacement. Preserves original file timestamps (modified, accessed, and creation
-/// time on Windows) when `preserve_mtime` is enabled.
+/// time on Windows) when `preserve_mtime` is enabled, reusing already-fetched source metadata when
+/// supplied to avoid redundant NTFS `stat` syscalls.
 pub fn write_optimized_safely(
     src: &Path,
     dst: &Path,
     bytes: &[u8],
+    cached_src_meta: Option<&fs::Metadata>,
     cfg: &OptimizeConfig,
 ) -> Result<(), IoSafeError> {
-    let original_meta = if cfg.preserve_mtime {
+    let fallback_meta = if cfg.preserve_mtime && cached_src_meta.is_none() {
         fs::metadata(src).ok()
     } else {
         None
     };
+    let original_meta = if cfg.preserve_mtime {
+        cached_src_meta.or(fallback_meta.as_ref())
+    } else {
+        None
+    };
 
-    if let Some(parent) = dst.parent() {
+    let is_overwrite = cfg.output_mode == OutputMode::Overwrite && src == dst;
+    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+    if !is_overwrite && !parent.as_os_str().is_empty() {
         fs::create_dir_all(parent).map_err(IoSafeError::WriteFailed)?;
     }
 
-    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
     let (tmp_path, mut tmp_file) =
         create_unique_temp_file(parent, "tmp").map_err(IoSafeError::WriteFailed)?;
 
-    // Write and flush to temporary file first to avoid ever corrupting target on crash/disk-full.
+    // Pre-allocate NTFS extent and flush userspace buffers without forcing per-file volume
+    // FlushFileBuffers (`sync_all`), keeping batch throughput high while atomic rename protects dst.
     let write_res = (|| -> Result<(), std::io::Error> {
+        let _ = tmp_file.set_len(bytes.len() as u64);
         tmp_file.write_all(bytes)?;
-        tmp_file.sync_all()?;
-        if let Some(meta) = &original_meta {
+        tmp_file.flush()?;
+        if let Some(meta) = original_meta {
             apply_preserved_timestamps(&tmp_file, meta);
         }
         Ok(())
@@ -293,36 +370,34 @@ pub fn write_optimized_safely(
         return Err(IoSafeError::WriteFailed(err));
     }
 
-    let is_overwrite = cfg.output_mode == OutputMode::Overwrite && src == dst;
     if is_overwrite
         && cfg.move_original_to_trash
-        && dst.exists()
         && let Err(err) = trash::delete(dst)
     {
         let _ = fs::remove_file(&tmp_path);
         return Err(IoSafeError::TrashFailed(err.to_string()));
     }
 
-    // On Windows, `fs::rename` fails if the destination exists; swap safely via a unique backup.
+    // On Windows, `fs::rename` uses `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)` which replaces
+    // `dst` in a single NTFS transaction. Fall back to backup-swap only if direct replace fails.
     #[cfg(windows)]
-    if dst.exists() {
-        if rename_with_retry(&tmp_path, dst).is_err() {
+    if let Err(direct_err) = rename_with_retry(&tmp_path, dst) {
+        if dst.exists() {
             let bak_path = unique_backup_path(parent);
             if let Err(err) = rename_with_retry(dst, &bak_path) {
                 let _ = fs::remove_file(&tmp_path);
                 return Err(IoSafeError::WriteFailed(err));
             }
             if let Err(err) = rename_with_retry(&tmp_path, dst) {
-                // Roll back original file if swapping in new file fails.
                 let _ = rename_with_retry(&bak_path, dst);
                 let _ = fs::remove_file(&tmp_path);
                 return Err(IoSafeError::WriteFailed(err));
             }
             let _ = fs::remove_file(&bak_path);
+        } else {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(IoSafeError::WriteFailed(direct_err));
         }
-    } else if let Err(err) = rename_with_retry(&tmp_path, dst) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(IoSafeError::WriteFailed(err));
     }
 
     #[cfg(not(windows))]

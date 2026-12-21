@@ -143,10 +143,168 @@ pub fn validate_suffix(raw: &str) -> Result<&str, &'static str> {
     Ok(trimmed)
 }
 
-/// Complete `oxipng` lossless optimization configuration.
+/// Top-level compression pipeline mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CompressionMode {
+    /// Pure lossless optimization via `oxipng`
+    #[default]
+    Lossless,
+    /// Lossy RGBA palette quantization via `imagequant` followed by `oxipng` lossless refinement
+    Lossy,
+}
+
+impl CompressionMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            CompressionMode::Lossless => "无损模式",
+            CompressionMode::Lossy => "有损模式",
+        }
+    }
+}
+
+/// Built-in lossy quantization presets mapped to `imagequant` parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LossyPreset {
+    /// High visual fidelity (quality 80..=95, 256 colors)
+    HighQuality,
+    /// Recommended TinyPNG-like balance (quality 65..=85, 256 colors)
+    Balanced,
+    /// Aggressive size reduction (quality 40..=70, 128 colors)
+    SmallSize,
+    /// User-customized lossy settings
+    Custom,
+}
+
+impl LossyPreset {
+    pub const ALL_BUILTIN: [LossyPreset; 3] = [
+        LossyPreset::HighQuality,
+        LossyPreset::Balanced,
+        LossyPreset::SmallSize,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LossyPreset::HighQuality => "高画质",
+            LossyPreset::Balanced => "推荐平衡",
+            LossyPreset::SmallSize => "极致瘦身",
+            LossyPreset::Custom => "自定义",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            LossyPreset::HighQuality => "质量 80–95 · 256色，肉眼几乎不可辨差异",
+            LossyPreset::Balanced => "质量 65–85 · 256色，通常节省 50%–75% 体积",
+            LossyPreset::SmallSize => "质量 40–70 · 128色，追求极限体积缩减",
+            LossyPreset::Custom => "已根据当前自定义有损参数运行",
+        }
+    }
+}
+
+/// Lossy palette-quantization configuration backed by `imagequant`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LossyConfig {
+    /// Minimum acceptable perceptual quality (0..=100) when `fallback_to_lossless` is enabled.
+    pub min_quality: u8,
+    /// Target maximum perceptual quality (0..=100).
+    pub max_quality: u8,
+    /// Maximum palette size (2..=256).
+    pub max_colors: u16,
+    /// Speed/quality trade-off (1 = slowest/best, 10 = fastest).
+    pub speed: u8,
+    /// Floyd-Steinberg dithering strength percentage (0..=100).
+    pub dithering: u8,
+    /// Automatically fall back to lossless `oxipng` when `min_quality` cannot be reached.
+    pub fallback_to_lossless: bool,
+}
+
+impl Default for LossyConfig {
+    fn default() -> Self {
+        Self {
+            min_quality: 65,
+            max_quality: 85,
+            max_colors: 256,
+            speed: 3,
+            dithering: 100,
+            fallback_to_lossless: true,
+        }
+    }
+}
+
+struct LossyPresetSpec {
+    preset: LossyPreset,
+    min_quality: u8,
+    max_quality: u8,
+    max_colors: u16,
+    speed: u8,
+    dithering: u8,
+}
+
+const LOSSY_SPECS: [LossyPresetSpec; 3] = [
+    LossyPresetSpec {
+        preset: LossyPreset::HighQuality,
+        min_quality: 80,
+        max_quality: 95,
+        max_colors: 256,
+        speed: 3,
+        dithering: 100,
+    },
+    LossyPresetSpec {
+        preset: LossyPreset::Balanced,
+        min_quality: 65,
+        max_quality: 85,
+        max_colors: 256,
+        speed: 3,
+        dithering: 100,
+    },
+    LossyPresetSpec {
+        preset: LossyPreset::SmallSize,
+        min_quality: 40,
+        max_quality: 70,
+        max_colors: 128,
+        speed: 3,
+        dithering: 85,
+    },
+];
+
+impl LossyConfig {
+    /// Applies a built-in lossy quality preset while keeping `fallback_to_lossless` intact.
+    pub fn apply_preset(&mut self, preset: LossyPreset) {
+        if let Some(spec) = LOSSY_SPECS.iter().find(|s| s.preset == preset) {
+            self.min_quality = spec.min_quality;
+            self.max_quality = spec.max_quality;
+            self.max_colors = spec.max_colors;
+            self.speed = spec.speed;
+            self.dithering = spec.dithering;
+        }
+    }
+
+    /// Zero-allocation detection of whether current lossy settings match a built-in preset.
+    pub fn detect_preset(&self) -> LossyPreset {
+        for spec in &LOSSY_SPECS {
+            if spec.min_quality == self.min_quality
+                && spec.max_quality == self.max_quality
+                && spec.max_colors == self.max_colors
+                && spec.speed == self.speed
+                && spec.dithering == self.dithering
+            {
+                return spec.preset;
+            }
+        }
+        LossyPreset::Custom
+    }
+}
+
+/// Complete optimization configuration covering both lossless `oxipng` and optional lossy `imagequant`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OptimizeConfig {
+    /// Pipeline mode: pure lossless (`oxipng`) or lossy quantization (`imagequant` + `oxipng`).
+    pub mode: CompressionMode,
+    /// Lossy quantization parameters (used only when `mode == CompressionMode::Lossy`).
+    pub lossy: LossyConfig,
+
     /// Optimization level: 0..=6 maps directly to `oxipng::Options::from_preset(level)` (6 = max).
     pub level: u8,
     pub strip: StripMode,
@@ -176,6 +334,8 @@ pub struct OptimizeConfig {
 impl Default for OptimizeConfig {
     fn default() -> Self {
         let mut cfg = Self {
+            mode: CompressionMode::Lossless,
+            lossy: LossyConfig::default(),
             level: 2,
             strip: StripMode::Safe,
             interlace: InterlaceMode::Strip,

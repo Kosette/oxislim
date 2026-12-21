@@ -12,8 +12,10 @@ pub fn configure_system_fonts(ctx: &egui::Context) {
         &[
             r"C:\Windows\Fonts\msyh.ttc",
             r"C:\Windows\Fonts\msyh.ttf",
+            r"C:\Windows\Fonts\Deng.ttf",
             r"C:\Windows\Fonts\YuGothM.ttc",
             r"C:\Windows\Fonts\simhei.ttf",
+            r"C:\Windows\Fonts\simsun.ttc",
         ]
     } else if cfg!(target_os = "macos") {
         &[
