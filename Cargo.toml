@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/core", "crates/app"]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 license = "GPL-3.0-or-later"
 
@@ -17,7 +17,7 @@ imagequant = { version = "4.4.1", default-features = false, features = [
 ] }
 png = "0.18.1"
 rayon = "1.12"
-walkdir = "3.1"
+walkdir = "3.1.1"
 serde = { version = "1.0", features = ["derive"] }
 toml = { version = "1.2.3", default-features = false, features = [
   "parse",
@@ -25,20 +25,20 @@ toml = { version = "1.2.3", default-features = false, features = [
   "serde",
 ] }
 directories = "6.0"
-trash = "5.4"
+trash = "5.4.2"
 thiserror = "2.0"
 
-egui = { version = "0.38.0", default-features = false, features = [
+egui = { version = "0.38.1", default-features = false, features = [
   "default_fonts",
 ] }
-eframe = { version = "0.38.0", default-features = false, features = [
+eframe = { version = "0.38.1", default-features = false, features = [
   "glow",
   "default_fonts",
   "clipboard",
   "x11",
   "wayland",
 ] }
-egui_extras = { version = "0.38.0", default-features = false }
+egui_extras = { version = "0.38.1", default-features = false }
 rfd = "0.18.0"
 
 [profile.release]
